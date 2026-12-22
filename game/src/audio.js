@@ -131,6 +131,34 @@ export class KartAudio {
     if (finalLap) this.tone(1568, 0.4, 'triangle', 0.15, 0.3);
   }
 
+  // Corner grades: S sings, A chimes, B just nods.
+  cornerGrade(grade, chain) {
+    if (grade === 'S') {
+      [1047, 1319, 1568].forEach((f, i) => this.tone(f, 0.2, 'triangle', 0.15, i * 0.06));
+      if (chain >= 2) this.tone(2093, 0.26, 'sine', 0.12, 0.18);
+    } else if (grade === 'A') {
+      [880, 1175].forEach((f, i) => this.tone(f, 0.16, 'triangle', 0.13, i * 0.06));
+    } else {
+      this.tone(587, 0.14, 'triangle', 0.09);
+    }
+  }
+
+  // The citrus surge that a clean-corner chain fires.
+  surge() {
+    this.noise(0.7, 0.18, 0, 1800);
+    this.tone(440, 0.6, 'sawtooth', 0.07, 0, 1320);
+    [784, 1047, 1568].forEach((f, i) => this.tone(f, 0.24, 'triangle', 0.14, 0.05 + i * 0.07));
+  }
+
+  slipstream() {
+    this.noise(0.85, 0.20, 0, 2400);
+    this.tone(520, 0.7, 'sine', 0.08, 0, 1560);
+  }
+
+  overtake() {
+    [988, 1319].forEach((f, i) => this.tone(f, 0.15, 'square', 0.07, i * 0.07));
+  }
+
   fanfare(won) {
     const notes = won ? [523, 659, 784, 1047, 784, 1047] : [392, 494, 587, 784];
     notes.forEach((f, i) => this.tone(f, 0.34, 'triangle', 0.17, i * 0.16));

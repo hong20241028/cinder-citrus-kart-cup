@@ -2,10 +2,11 @@
 // racer game" bounty (Node 22, standard library only).
 //
 // The game lives in game/: plain static files a desktop browser loads
-// offline. Eight karts on a starting grid race three laps around a
-// volcano grove circuit — item crates, chili boosts, bubble shields,
-// citrus peels, drift boosts, a lap counter, a live tower, a minimap
-// and a finish line to cross first.
+// offline. Clean corners charge your boost — chain S/A grades at the
+// 24 named apexes to fire a Citrus Surge. 3 circuits x reverse = 6
+// layouts, 8 karts on a grid, 3 laps a race, a 3-race cup with
+// points, item crates, slipstream, 3 drift tiers, a lap counter, a
+// live tower, a minimap and a finish line to cross first.
 //
 // This program hands the entry in: it copies game/ and screenshots/
 // from beside this file to /output and writes /output/dossier.json

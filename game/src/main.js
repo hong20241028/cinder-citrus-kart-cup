@@ -1,9 +1,14 @@
 // Cinder & Citrus Kart Cup — a complete kart racer in the browser.
-// Eight karts on a grid, three laps around a volcano grove circuit,
-// item crates, drift boosts, peels, bubbles and a finish to cross first.
+// Clean corners charge your boost: chain S/A grades at the 24 named
+// apexes to fire a Citrus Surge. 3 circuits x reverse = 6 layouts,
+// 8 karts, 3 laps a race, a 3-race cup with points, item crates,
+// slipstream, drift tiers, peels, bubbles and a finish to cross first.
 // Keyboard and mouse, synthesized sound, no network, no libraries.
 
-import { buildTrack, segmentAt, trackOutline, SEG_LEN, ROAD_W, DRAW_SEGMENTS, TOTAL_LAPS } from './track.js';
+import {
+  buildTrack, segmentAt, trackOutline, cornerList, CIRCUITS,
+  SEG_LEN, ROAD_W, DRAW_SEGMENTS, TOTAL_LAPS,
+} from './track.js';
 import { RACERS, drawKart, drawItemBox, drawPeel, drawRoadside, drawBackdrop } from './kart-art.js';
 import { KartAudio } from './audio.js';
 
@@ -22,12 +27,17 @@ const ITEMS = {
   starfruit: { name: 'Golden Starfruit', icon: '⭐', blurb: 'Boost and shield together. Rare and smug.' },
 };
 
+const CUP_POINTS = [10, 8, 6, 5, 4, 3, 2, 1];   // 1st..8th, per cup race
+const CUP_RACES = 3;
+
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const audio = new KartAudio();
-const segments = buildTrack();
-const LAP_LENGTH = segments.length * SEG_LEN;
-const outline = trackOutline(segments);
+let segments = buildTrack(0, false);
+let LAP_LENGTH = segments.length * SEG_LEN;
+let outline = trackOutline(segments);
+let corners = cornerList(segments);
+const CIRCUIT_CORNER_COUNTS = CIRCUITS.map((_, i) => cornerList(buildTrack(i, false)).length);
 const params = new URLSearchParams(location.search);
 const shotMode = params.get('shot');
 const selftestMode = params.get('selftest') === '1';
@@ -52,9 +62,39 @@ const state = {
   place: 8,
   finalPlace: null,
   buttons: [],
-  stats: { pickups: 0, itemsUsed: 0, bumps: 0, drifts: 0 },
+  stats: freshStats(),
   autopilot: false,
+  // circuit / cup selection and progress
+  circuitIndex: 0,
+  reverse: false,
+  cup: null,               // { race, points: {name: n}, order: [circuitIdx...] }
+  cornerPopup: null,       // { grade, name, chain, until }
+  overtakePopup: null,     // { text, until }
+  prevPlace: 8,
 };
+
+function freshStats() {
+  return {
+    pickups: 0, itemsUsed: 0, bumps: 0, drifts: 0,
+    grades: { S: 0, A: 0, B: 0 }, bestChain: 0, surges: 0,
+    overtakes: 0, slipstreams: 0,
+  };
+}
+
+function circuit() { return CIRCUITS[state.circuitIndex]; }
+function circuitLabel() {
+  return `${circuit().name}${state.reverse ? ' · REVERSE' : ''}`;
+}
+
+// Swap the whole circuit: new segments, outline and named corners.
+function loadCircuit(index, reverse) {
+  state.circuitIndex = ((index % CIRCUITS.length) + CIRCUITS.length) % CIRCUITS.length;
+  state.reverse = !!reverse;
+  segments = buildTrack(state.circuitIndex, state.reverse);
+  LAP_LENGTH = segments.length * SEG_LEN;
+  outline = trackOutline(segments);
+  corners = cornerList(segments);
+}
 
 const keys = new Set();
 let mouseSteer = 0;
@@ -82,6 +122,7 @@ function makePlayer() {
     lapIndex: 0, lapStart: 0, lapTimes: [], bestLap: null,
     item: null, itemHeldFor: 0, boostUntil: 0, shieldUntil: 0,
     spinUntil: 0, driftCharge: 0, drifting: false, bumpCooldownUntil: 0,
+    slip: 0, slipBoostUntil: 0, cornerChain: 0,
     finished: false, finishTime: null,
   };
 }
@@ -95,7 +136,7 @@ function makeRivals() {
     { progress: 800, x: -0.45 }, { progress: 800, x: 0.45 },
     { progress: 60, x: -0.45 },
   ];
-  const topSpeeds = [8720, 8640, 8580, 8500, 8430, 8360, 8280];
+  const topSpeeds = [8940, 8860, 8790, 8710, 8640, 8570, 8490];
   return slots.map((slot, i) => ({
     racer: RACERS[i + 1],
     number: i + 2,
@@ -120,8 +161,11 @@ function resetRace() {
   state.confetti = [];
   state.raceTime = 0;
   state.place = 8;
+  state.prevPlace = 8;
   state.finalPlace = null;
-  state.stats = { pickups: 0, itemsUsed: 0, bumps: 0, drifts: 0 };
+  state.cornerPopup = null;
+  state.overtakePopup = null;
+  state.stats = freshStats();
   for (const seg of segments) {
     if (seg.itemBox) seg.itemBox.takenUntil = [0, 0, 0];
   }
@@ -147,6 +191,55 @@ function startRace(skipCountdown = false) {
     state.countdown = 3.6;
     state.countdownShown = 4;
   }
+}
+
+// A cup is three races: the chosen circuit, the next one, then the
+// third in reverse — points every race, champion at the end.
+function startCup(skipCountdown = false) {
+  const start = state.circuitIndex;
+  state.cup = {
+    race: 0,
+    order: [start, (start + 1) % CIRCUITS.length, (start + 2) % CIRCUITS.length],
+    points: {},
+    places: {},
+  };
+  for (const racer of RACERS) state.cup.points[racer.name] = 0;
+  loadCircuit(state.cup.order[0], false);
+  startRace(skipCountdown);
+}
+
+function startSingle(skipCountdown = false) {
+  state.cup = null;
+  loadCircuit(state.circuitIndex, state.reverse);
+  startRace(skipCountdown);
+}
+
+// After a cup race: bank the points, then line up the next circuit
+// (the finale runs in reverse).
+function advanceCup(skipCountdown = false) {
+  if (!state.cup) { startSingle(skipCountdown); return; }
+  if (state.cup.race >= CUP_RACES - 1) { startCup(skipCountdown); return; }
+  state.cup.race++;
+  const finale = state.cup.race === CUP_RACES - 1;
+  loadCircuit(state.cup.order[state.cup.race], finale);
+  startRace(skipCountdown);
+}
+
+function cupStandings() {
+  if (!state.cup) return [];
+  return RACERS
+    .map((racer) => ({
+      racer,
+      points: state.cup.points[racer.name] || 0,
+      place: state.cup.places[racer.name] || null,
+      you: racer === RACERS[0],
+    }))
+    .sort((a, b) => b.points - a.points || (a.place || 9) - (b.place || 9));
+}
+
+function cupLabel() {
+  if (!state.cup) return circuitLabel();
+  return `CUP RACE ${state.cup.race + 1}/${CUP_RACES} · ${circuitLabel()}`;
 }
 
 function currentPlace() {
@@ -225,6 +318,68 @@ function spinPlayer() {
   audio.spin();
 }
 
+// Drift tiers: sparks tell you what you have banked before you let go.
+function driftTier(charge) {
+  if (charge >= 1.25) return { name: 'INFERNO', color: 'rgba(125,230,255,' };
+  if (charge >= 0.9) return { name: 'FLAME', color: 'rgba(255,210,62,' };
+  return { name: 'SPARK', color: 'rgba(255,122,26,' };
+}
+
+function spawnDriftSparks(steer) {
+  const tier = driftTier(state.player.driftCharge);
+  for (let i = 0; i < 3; i++) {
+    state.particles.push({
+      kind: 'spark',
+      x: W / 2 + (Math.random() - 0.5) * 300 - steer * 120,
+      y: H - 62 + Math.random() * 18,
+      vx: -steer * (260 + Math.random() * 320) + (Math.random() - 0.5) * 120,
+      vy: -(40 + Math.random() * 130),
+      life: 0.38, age: 0, size: 2 + Math.random() * 3,
+      color: tier.color,
+    });
+  }
+}
+
+// The hook: every named apex grades your line S/A/B on speed carried
+// and road position. S/A grades chain; a chain of three fires a
+// Citrus Surge boost. A scruffy B breaks the chain.
+function gradeCornersCrossed(before, after, ctxNow) {
+  const p = state.player;
+  if (state.raceTime < 4 || p.finished) return;
+  for (const corner of corners) {
+    const apexZ = corner.apex * SEG_LEN;
+    // Which lap's copy of this apex did we just cross, if any?
+    const lapBase = Math.floor(before / LAP_LENGTH) * LAP_LENGTH;
+    for (const base of [lapBase, lapBase + LAP_LENGTH]) {
+      const at = base + apexZ;
+      if (before < at && after >= at) {
+        let grade = 'B';
+        if (!ctxNow.offroad && !ctxNow.spinning && ctxNow.speedRatio > 0.90 && Math.abs(p.x) < 0.55) grade = 'S';
+        else if (!ctxNow.offroad && !ctxNow.spinning && ctxNow.speedRatio > 0.74 && Math.abs(p.x) < 0.88) grade = 'A';
+        state.stats.grades[grade]++;
+        if (grade === 'B') {
+          p.cornerChain = 0;
+        } else {
+          p.cornerChain++;
+          state.stats.bestChain = Math.max(state.stats.bestChain, p.cornerChain);
+        }
+        state.cornerPopup = {
+          grade, name: corner.name, chain: p.cornerChain,
+          started: state.time, until: state.time + 1.9,
+        };
+        audio.cornerGrade(grade, p.cornerChain);
+        if (p.cornerChain >= 3) {
+          p.cornerChain = 0;
+          state.stats.surges++;
+          p.boostUntil = Math.max(p.boostUntil, state.raceTime + 1.7);
+          showToast('CITRUS SURGE! Clean-corner chain x3');
+          audio.surge();
+        }
+      }
+    }
+  }
+}
+
 function updatePlayer(dt, input) {
   const p = state.player;
   const seg = segmentAt(segments, p.progress);
@@ -242,10 +397,12 @@ function updatePlayer(dt, input) {
     p.driftCharge = Math.min(1.6, p.driftCharge + dt);
     steer *= 1.6;
     if (Math.random() < 0.75) spawnDust(steer);
+    spawnDriftSparks(steer);
   } else {
     if (p.drifting && p.driftCharge > 0.55) {
+      const tier = driftTier(p.driftCharge);
       p.boostUntil = Math.max(p.boostUntil, state.raceTime + 0.7 + p.driftCharge * 0.8);
-      showToast('Drift boost!');
+      showToast(`${tier.name} drift boost!`);
       audio.useItem('chili');
     }
     p.drifting = false;
@@ -258,7 +415,34 @@ function updatePlayer(dt, input) {
   p.x = clamp(p.x, -2.35, 2.35);
   p.steerVisual = lerp(p.steerVisual, steer, Math.min(1, dt * 9));
 
-  let maxSpeed = boosting ? BOOST_SPEED : PLAYER_MAX_SPEED;
+  // Slipstream: tuck in behind a rival and the wake pulls you along.
+  // Hold it about a second and it fires as a proper boost.
+  let inWake = false;
+  if (!spinning && !offroad && speedRatio > 0.45) {
+    for (const r of state.rivals) {
+      const gap = r.progress - p.progress;
+      if (gap > 520 && gap < 3400 && Math.abs(r.x - p.x) < 0.42 && state.raceTime >= r.spinUntil) {
+        inWake = true;
+        break;
+      }
+    }
+  }
+  if (inWake) {
+    p.slip = Math.min(1, p.slip + dt / 0.7);
+    if (p.slip >= 1 && state.raceTime >= p.slipBoostUntil) {
+      p.slip = 0;
+      p.slipBoostUntil = state.raceTime + 1.5;
+      state.stats.slipstreams++;
+      showToast('SLIPSTREAM!');
+      audio.slipstream();
+    }
+  } else {
+    p.slip = Math.max(0, p.slip - dt * 1.8);
+  }
+  const slipBoosting = state.raceTime < p.slipBoostUntil;
+
+  let maxSpeed = boosting || slipBoosting ? BOOST_SPEED : PLAYER_MAX_SPEED;
+  if (inWake && !boosting) maxSpeed = Math.max(maxSpeed, PLAYER_MAX_SPEED * 1.07);
   if (offroad && !boosting) maxSpeed = OFFROAD_SPEED;
   if (spinning) maxSpeed = 1500;
   if (input.throttle && !spinning) {
@@ -278,6 +462,7 @@ function updatePlayer(dt, input) {
   const before = p.progress;
   p.progress += p.speed * dt;
   state.backdropShift += seg.curve * speedRatio * dt * 26;
+  gradeCornersCrossed(before, p.progress, { speedRatio, offroad, spinning });
 
   // Lap line crossings.
   const lapIndex = Math.floor(p.progress / LAP_LENGTH);
@@ -397,6 +582,14 @@ function finishRace() {
   p.finished = true;
   p.finishTime = state.raceTime;
   state.finalPlace = currentPlace();
+  if (state.cup) {
+    // Points by the order as you cross: finishers by time, the rest
+    // by track position.
+    standings().forEach((row, i) => {
+      state.cup.points[row.racer.name] += CUP_POINTS[i] || 0;
+      state.cup.places[row.racer.name] = i + 1;
+    });
+  }
   state.mode = 'finished';
   audio.stopEngine();
   audio.fanfare(state.finalPlace === 1);
@@ -455,10 +648,20 @@ function autopilotInput() {
       break;
     }
   }
+  let tuckGap = Infinity;
+  for (const r of state.rivals) {
+    const gap = r.progress - p.progress;
+    if (gap > 700 && gap < 2400 && Math.abs(r.x - p.x) < 0.55 && state.raceTime >= p.slipBoostUntil) {
+      targetX = r.x;
+      tuckGap = gap;
+      break;
+    }
+  }
   if (p.item && p.itemHeldFor > 0.8) useItem();
   return {
     steer: clamp((targetX - p.x) * 2.4 - seg.curve * 0.035, -1, 1),
-    throttle: true,
+    // Sit in the wake until the slipstream fires, then go past.
+    throttle: !(tuckGap < 1500 && p.slip < 0.95 && state.raceTime >= p.boostUntil),
     brake: false,
     drift: Math.abs(seg.curve) >= 6 && Math.abs(p.x) < 0.8,
   };
@@ -498,6 +701,22 @@ function update(dt) {
   updatePlayer(dt, input);
   if (state.mode === 'racing') updateRivals(dt);
   state.place = currentPlace();
+  if (state.place < state.prevPlace && state.raceTime > 1.2 && !state.player.finished) {
+    // Name the rival we just went past: the closest one now behind.
+    let passed = null;
+    let bestGap = Infinity;
+    for (const r of state.rivals) {
+      const gap = state.player.progress - r.progress;
+      if (gap > 0 && gap < bestGap) { bestGap = gap; passed = r; }
+    }
+    state.stats.overtakes++;
+    state.overtakePopup = {
+      text: passed ? `▲ P${state.place} — passed ${passed.racer.name}!` : `▲ P${state.place}!`,
+      until: state.time + 1.8,
+    };
+    audio.overtake();
+  }
+  state.prevPlace = state.place;
   audio.setEngine(state.player.speed / BOOST_SPEED, state.raceTime < state.player.boostUntil);
 }
 
@@ -614,9 +833,10 @@ function drawRoad() {
     ctx.rect(0, 0, W, proj.clipY);
     ctx.clip();
 
-    const grass = seg.alt ? '#527a34' : '#486e2e';
-    const rumble = seg.alt ? '#f97316' : '#fff7e8';
-    const road = seg.alt ? '#403d47' : '#38353f';
+    const theme = circuit().theme;
+    const grass = seg.alt ? theme.grass[0] : theme.grass[1];
+    const rumble = seg.alt ? theme.rumble[0] : theme.rumble[1];
+    const road = seg.alt ? theme.road[0] : theme.road[1];
     ctx.fillStyle = grass;
     ctx.fillRect(0, proj.y2, W, proj.y1 - proj.y2);
     polygon(proj.x1 - proj.w1 * 1.14, proj.y1, proj.x1 + proj.w1 * 1.14, proj.y1,
@@ -637,11 +857,14 @@ function drawRoad() {
 
     ctx.restore();
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, W, proj.clipY);
+    ctx.clip();
     const spriteScale = { citrusTree: 0.82, agave: 0.5, cinderRock: 0.66, bannerPole: 0.54, stoneArch: 1.05 };
     const sprites = [...seg.sprites].sort((a, b) => Math.abs(b.offset) - Math.abs(a.offset));
     for (const sprite of sprites) {
       const w = proj.w1 * (spriteScale[sprite.type] || 0.8);
-      if (w < 5) continue;
+      if (w < 5 || w > 430) continue;   // too close to the camera: skip, don't fill the screen
       drawRoadside(ctx, sprite.type, proj.x1 + sprite.offset * proj.w1, proj.y1, w, state.time);
     }
 
@@ -654,6 +877,23 @@ function drawRoad() {
       });
     }
 
+    if (seg.corner && proj.w1 > 90 && proj.w1 < 460) {
+      // A trackside board naming the apex you are about to be graded on.
+      const signX = proj.x1 + (seg.curve >= 0 ? -1.62 : 1.62) * proj.w1;
+      const signW = Math.min(230, proj.w1 * 0.62);
+      const signH = signW * 0.30;
+      const poleH = Math.min(90, proj.w1 * 0.30);
+      ctx.fillStyle = '#4a2f1d';
+      ctx.fillRect(signX - 3, proj.y1 - signH - poleH, 6, signH + poleH);
+      roundRectPath(signX - signW / 2, proj.y1 - signH - poleH, signW, signH, 8);
+      ctx.fillStyle = 'rgba(26,14,8,0.88)'; ctx.fill();
+      ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = '#ffd23e';
+      ctx.font = `900 ${Math.max(11, signH * 0.34)}px "Trebuchet MS", sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(seg.corner.name.toUpperCase(), signX, proj.y1 - signH / 2 - poleH);
+    }
+
     const here = occupants.get(seg.index);
     if (here) {
       here.sort((a, b) => b.progress - a.progress);
@@ -662,7 +902,7 @@ function drawRoad() {
 
     if (n > DRAW_SEGMENTS * 0.45) {
       const fog = Math.pow((n / DRAW_SEGMENTS - 0.45) / 0.55, 2) * 0.5;
-      ctx.fillStyle = `rgba(238,150,104,${fog.toFixed(3)})`;
+      ctx.fillStyle = `rgba(${circuit().theme.fog},${fog.toFixed(3)})`;
       ctx.fillRect(0, proj.y2, W, proj.y1 - proj.y2);
     }
     ctx.restore();
@@ -719,12 +959,49 @@ function drawPlayerKart() {
     time: state.time,
   });
   for (const pt of state.particles) {
-    const a = 0.4 * (1 - pt.age / pt.life);
-    ctx.fillStyle = `${pt.color}${a.toFixed(3)})`;
-    ctx.beginPath();
-    ctx.ellipse(pt.x, pt.y, pt.size * (1 + pt.age), pt.size * 0.55 * (1 + pt.age), 0, 0, Math.PI * 2);
-    ctx.fill();
+    const a = (pt.kind === 'spark' ? 0.95 : 0.4) * (1 - pt.age / pt.life);
+    if (pt.kind === 'spark') {
+      ctx.strokeStyle = `${pt.color}${a.toFixed(3)})`;
+      ctx.lineWidth = pt.size;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(pt.x - pt.vx * 0.045, pt.y - pt.vy * 0.045);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = `${pt.color}${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(pt.x, pt.y, pt.size * (1 + pt.age), pt.size * 0.55 * (1 + pt.age), 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
+}
+
+// Wind lines when the slipstream is charging or firing.
+function drawWindLines() {
+  const p = state.player;
+  const firing = state.raceTime < p.slipBoostUntil;
+  const strength = firing ? 1 : p.slip;
+  if (state.mode !== 'racing' || strength < 0.12) return;
+  ctx.save();
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 26; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    const lane = (i * 137) % 100 / 100;
+    const speed = 900 + lane * 900;
+    const travel = (state.time * speed + i * 211) % (H * 0.9);
+    const y = H * 0.12 + travel;
+    const spread = 120 + lane * 430 + travel * 0.35;
+    const x = W / 2 + side * spread;
+    const len = (46 + lane * 90) * strength;
+    ctx.strokeStyle = `rgba(255,247,232,${(0.10 + 0.38 * strength * (1 - lane * 0.5)).toFixed(3)})`;
+    ctx.lineWidth = 2 + lane * 3;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + side * len * 0.22, y + len);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function drawMinimap(x, y, size) {
@@ -811,14 +1088,21 @@ function drawHUD() {
   const lap = clamp(Math.floor(p.progress / LAP_LENGTH) + 1, 1, TOTAL_LAPS);
   ctx.textBaseline = 'middle';
 
-  panel(18, 16, 252, 92);
+  panel(18, 16, 300, 118);
   ctx.fillStyle = '#ffd23e';
   ctx.font = '900 40px "Trebuchet MS", sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(`LAP ${lap}/${TOTAL_LAPS}`, 36, 50);
+  ctx.fillText(`LAP ${lap}/${TOTAL_LAPS}`, 36, 48);
   ctx.fillStyle = '#fff7e8';
   ctx.font = '800 25px "Trebuchet MS", sans-serif';
-  ctx.fillText(`${ordinal(state.place)} of 8`, 36, 88);
+  ctx.fillText(`${ordinal(state.place)} of 8`, 196, 48);
+  ctx.font = '800 16px "Trebuchet MS", sans-serif';
+  ctx.fillStyle = '#ffcf9e';
+  ctx.fillText(cupLabel(), 36, 84);
+  ctx.font = '800 15px "Trebuchet MS", sans-serif';
+  ctx.fillStyle = p.cornerChain > 0 ? '#7CFC9a' : 'rgba(255,247,232,0.6)';
+  const chainDots = '●'.repeat(p.cornerChain) + '○'.repeat(Math.max(0, 3 - p.cornerChain));
+  ctx.fillText(`corner chain ${chainDots}  S:${state.stats.grades.S} A:${state.stats.grades.A} B:${state.stats.grades.B}`, 36, 110);
 
   panel(462, 16, 356, 72);
   ctx.textAlign = 'center';
@@ -833,9 +1117,9 @@ function drawHUD() {
   drawMinimap(W - 176, 16, 158);
 
   // live tower
-  panel(18, 122, 196, 8 * 27 + 16, 'rgba(26,14,8,0.62)');
+  panel(18, 146, 196, 8 * 27 + 16, 'rgba(26,14,8,0.62)');
   standings().forEach((row, i) => {
-    const y = 122 + 22 + i * 27;
+    const y = 146 + 22 + i * 27;
     ctx.fillStyle = row.racer.body;
     ctx.beginPath(); ctx.arc(42, y, 8, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = row.you ? '#ffd23e' : '#fff7e8';
@@ -862,10 +1146,15 @@ function drawHUD() {
     ctx.fillText('item crate', slot.x + slot.w / 2, slot.y + 80);
   }
   if (p.drifting || p.driftCharge > 0) {
+    const tier = driftTier(p.driftCharge);
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    roundRectPath(slot.x, slot.y - 20, slot.w, 12, 6); ctx.fill();
-    ctx.fillStyle = p.driftCharge > 0.55 ? '#ffd23e' : '#ff7a1a';
-    roundRectPath(slot.x, slot.y - 20, slot.w * clamp(p.driftCharge / 1.2, 0, 1), 12, 6); ctx.fill();
+    roundRectPath(slot.x, slot.y - 38, slot.w, 30, 8); ctx.fill();
+    ctx.fillStyle = '#fff7e8';
+    ctx.font = '900 13px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${tier.name} DRIFT`, slot.x + slot.w / 2, slot.y - 29);
+    ctx.fillStyle = tier.color + '0.95)';
+    roundRectPath(slot.x + 4, slot.y - 19, (slot.w - 8) * clamp(p.driftCharge / 1.6, 0, 1), 8, 4); ctx.fill();
   }
 
   // speedometer
@@ -885,6 +1174,17 @@ function drawHUD() {
   ctx.font = '700 15px "Trebuchet MS", sans-serif';
   ctx.fillStyle = '#ffcf9e';
   ctx.fillText('km/h', sx, sy + 38);
+  // slipstream charge
+  const slipFiring = state.raceTime < p.slipBoostUntil;
+  if (p.slip > 0.02 || slipFiring) {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRectPath(sx - 80, sy - 92, 160, 22, 8); ctx.fill();
+    ctx.fillStyle = slipFiring ? '#7CFC9a' : '#7de6ff';
+    roundRectPath(sx - 76, sy - 88, 152 * (slipFiring ? 1 : p.slip), 14, 6); ctx.fill();
+    ctx.fillStyle = '#10222b';
+    ctx.font = '900 12px "Trebuchet MS", sans-serif';
+    ctx.fillText(slipFiring ? 'SLIPSTREAM!' : 'SLIPSTREAM…', sx, sy - 81);
+  }
 
   if (state.time < state.messageUntil) {
     ctx.font = '900 62px "Trebuchet MS", sans-serif';
@@ -902,6 +1202,40 @@ function drawHUD() {
     ctx.fillStyle = '#fff7e8';
     ctx.textAlign = 'center';
     ctx.fillText(state.toast, W / 2, 261);
+  }
+
+  // Corner grade popup: big letter, corner name, chain state.
+  if (state.cornerPopup && state.time < state.cornerPopup.until) {
+    const cp = state.cornerPopup;
+    const elapsed = state.time - (cp.started ?? state.time);
+    const pop = 1 + Math.max(0, 0.35 - elapsed) * 0.9;
+    const colors = { S: '#ffd23e', A: '#7CFC9a', B: '#ffb35c' };
+    panel(W - 336, 196, 318, 104, 'rgba(26,14,8,0.82)');
+    ctx.textAlign = 'center';
+    ctx.fillStyle = colors[cp.grade];
+    ctx.font = `900 ${Math.round(64 * pop)}px "Trebuchet MS", sans-serif`;
+    ctx.fillText(cp.grade, W - 292, 250);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff7e8';
+    ctx.font = '900 21px "Trebuchet MS", sans-serif';
+    ctx.fillText(cp.name, W - 248, 228);
+    ctx.font = '800 16px "Trebuchet MS", sans-serif';
+    ctx.fillStyle = '#ffcf9e';
+    ctx.fillText(cp.grade === 'B'
+      ? 'scruffy — chain broken'
+      : `clean x${cp.chain}${cp.chain >= 2 ? ' — 1 more = SURGE' : ''}`, W - 248, 256);
+    ctx.font = '700 14px "Trebuchet MS", sans-serif';
+    ctx.fillStyle = 'rgba(255,247,232,0.65)';
+    ctx.fillText('3 clean corners = Citrus Surge', W - 248, 280);
+  }
+
+  if (state.overtakePopup && state.time < state.overtakePopup.until) {
+    ctx.font = '900 30px "Trebuchet MS", sans-serif';
+    const tw = ctx.measureText(state.overtakePopup.text).width + 48;
+    panel(W / 2 - tw / 2, 300, tw, 50, 'rgba(20,70,40,0.85)');
+    ctx.fillStyle = '#d9ffe2';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.overtakePopup.text, W / 2, 326);
   }
 }
 
@@ -921,27 +1255,62 @@ function drawButton(x, y, w, h, label, action, primary = true) {
 
 function drawTitle() {
   ctx.textBaseline = 'middle';
-  panel(190, 34, 900, 168, 'rgba(26,14,8,0.72)');
+  panel(150, 26, 980, 176, 'rgba(26,14,8,0.74)');
   ctx.textAlign = 'center';
   ctx.fillStyle = '#ffd23e';
-  ctx.font = '900 64px "Trebuchet MS", sans-serif';
-  ctx.fillText('CINDER & CITRUS', W / 2, 92);
+  ctx.font = '900 62px "Trebuchet MS", sans-serif';
+  ctx.fillText('CINDER & CITRUS', W / 2, 80);
   ctx.fillStyle = '#fff7e8';
-  ctx.font = '900 40px "Trebuchet MS", sans-serif';
-  ctx.fillText('KART CUP  🏁', W / 2, 148);
-  ctx.font = '700 20px "Trebuchet MS", sans-serif';
-  ctx.fillStyle = '#ffcf9e';
-  ctx.fillText('8 karts on the grid · 3 laps around the volcano grove · item crates · drift boosts', W / 2, 184);
+  ctx.font = '900 38px "Trebuchet MS", sans-serif';
+  ctx.fillText('KART CUP  🏁', W / 2, 132);
+  ctx.font = '800 21px "Trebuchet MS", sans-serif';
+  ctx.fillStyle = '#7CFC9a';
+  ctx.fillText('Clean corners charge your boost — chain S/A apexes to fire a Citrus Surge', W / 2, 170);
 
-  panel(238, H - 196, 804, 92, 'rgba(26,14,8,0.78)');
+  // Circuit picker: 3 circuits, each also drivable in reverse.
+  const cardW = 308;
+  const cardY = 222;
+  CIRCUITS.forEach((c, i) => {
+    const x = W / 2 - cardW * 1.5 - 16 + i * (cardW + 16);
+    const selected = i === state.circuitIndex;
+    state.buttons.push({ x, y: cardY, w: cardW, h: 96, action: `circuit:${i}` });
+    roundRectPath(x, cardY, cardW, 96, 16);
+    ctx.fillStyle = selected ? 'rgba(122,59,0,0.92)' : 'rgba(26,14,8,0.78)';
+    ctx.fill();
+    ctx.strokeStyle = selected ? '#ffd23e' : 'rgba(255,190,90,0.4)';
+    ctx.lineWidth = selected ? 3 : 1.5;
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = selected ? '#ffd23e' : '#fff7e8';
+    ctx.font = '900 25px "Trebuchet MS", sans-serif';
+    ctx.fillText(`${i + 1}. ${c.name}`, x + cardW / 2, cardY + 30);
+    ctx.font = '700 15px "Trebuchet MS", sans-serif';
+    ctx.fillStyle = '#ffcf9e';
+    ctx.fillText(c.tagline, x + cardW / 2, cardY + 58);
+    ctx.font = '800 15px "Trebuchet MS", sans-serif';
+    ctx.fillStyle = 'rgba(255,247,232,0.85)';
+    const cornerCount = CIRCUIT_CORNER_COUNTS[i];
+    ctx.fillText(`${cornerCount} named corners · 3 laps · fwd + reverse`, x + cardW / 2, cardY + 80);
+  });
+
+  panel(190, H - 238, 900, 104, 'rgba(26,14,8,0.80)');
   ctx.fillStyle = '#fff7e8';
-  ctx.font = '700 20px "Trebuchet MS", sans-serif';
-  ctx.fillText('Drive: ↑ / W  ·  Steer: ← → or hold mouse side  ·  Brake: ↓ / S', W / 2, H - 166);
-  ctx.fillText('Drift: hold Shift in a corner, release for boost  ·  Item: Space  ·  Pause: P  ·  Mute: M', W / 2, H - 134);
-  drawButton(W / 2 - 170, H - 92, 340, 64, '🏁  START RACE', 'start');
-  ctx.fillStyle = 'rgba(255,247,232,0.85)';
+  ctx.font = '800 20px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('3 circuits × reverse = 6 layouts · 24 named corners · 8 karts · 4 items · slipstream · 3 drift tiers', W / 2, H - 208);
+  ctx.font = '700 19px "Trebuchet MS", sans-serif';
+  ctx.fillText('Drive ↑/W · Steer ←→ · Drift Shift · Item Space · Pause P · Mute M · Pick circuit 1-3 · Reverse V', W / 2, H - 176);
+  ctx.font = '700 17px "Trebuchet MS", sans-serif';
+  ctx.fillStyle = '#ffcf9e';
+  ctx.fillText(state.reverse
+    ? `Single race: ${circuit().name} REVERSE — same corners, opposite direction`
+    : `Cup: ${circuit().name} → next circuit → finale in reverse. Points 10-8-6-5-4-3-2-1.`, W / 2, H - 148);
+
+  drawButton(W / 2 - 360, H - 118, 340, 64, '🏆  START CUP (3 RACES)', 'cup');
+  drawButton(W / 2 + 20, H - 118, 340, 64, state.reverse ? '🏁  SINGLE · REVERSE' : '🏁  SINGLE RACE', 'single', false);
+  ctx.fillStyle = 'rgba(255,247,232,0.9)';
   ctx.font = '700 16px "Trebuchet MS", sans-serif';
-  ctx.fillText('LAP 1/3 · you start 8th — cross the finish first', W / 2, 232);
+  ctx.fillText('You start 8th every race — cross the finish first', W / 2, H - 28);
 }
 
 function drawCountdown() {
@@ -976,39 +1345,80 @@ function drawFinished() {
   }
   const place = state.finalPlace || currentPlace();
   const won = place === 1;
-  panel(340, 70, 600, 600, 'rgba(26,14,8,0.88)');
+  const inCup = !!state.cup;
+  const cupDone = inCup && state.cup.race >= CUP_RACES - 1;
+  const cupRows = cupStandings();
+  const champion = cupDone && cupRows.length && cupRows[0].you;
+  panel(320, 54, 640, 640, 'rgba(26,14,8,0.88)');
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = '74px "Trebuchet MS", sans-serif';
-  ctx.fillText(won ? '🏆' : place <= 3 ? '🥈' : '🏁', W / 2, 146);
-  ctx.fillStyle = won ? '#ffd23e' : '#fff7e8';
-  ctx.font = '900 54px "Trebuchet MS", sans-serif';
-  ctx.fillText(won ? 'YOU WIN THE CUP!' : `FINISHED ${ordinal(place).toUpperCase()}`, W / 2, 216);
+  ctx.font = '68px "Trebuchet MS", sans-serif';
+  ctx.fillText(champion || won ? '🏆' : place <= 3 ? '🥈' : '🏁', W / 2, 122);
+  ctx.fillStyle = champion || won ? '#ffd23e' : '#fff7e8';
+  ctx.font = '900 50px "Trebuchet MS", sans-serif';
+  ctx.fillText(
+    champion ? 'CUP CHAMPION!'
+      : cupDone ? `CUP: ${ordinal(cupRows.findIndex((r) => r.you) + 1).toUpperCase()} OVERALL`
+      : won ? (inCup ? `RACE ${state.cup.race + 1} WON!` : 'YOU WIN!')
+      : `FINISHED ${ordinal(place).toUpperCase()}`,
+    W / 2, 188);
   ctx.fillStyle = '#ffcf9e';
-  ctx.font = '700 21px "Trebuchet MS", sans-serif';
-  ctx.fillText(won
-    ? 'First across the line, three laps of cinder and citrus.'
-    : 'The volcano keeps the trophy this time. One more run?', W / 2, 254);
+  ctx.font = '700 20px "Trebuchet MS", sans-serif';
+  ctx.fillText(
+    inCup
+      ? `${cupLabel()} · finished ${ordinal(place)} (+${CUP_POINTS[place - 1] || 0} pts)`
+      : `${circuitLabel()} · three laps of cinder and citrus`,
+    W / 2, 226);
   ctx.fillStyle = '#fff7e8';
-  ctx.font = '800 22px "Trebuchet MS", sans-serif';
-  ctx.fillText(`Your time ${formatTime(state.player.finishTime)}   ·   best lap ${formatTime(state.player.bestLap)}   ·   items ${state.stats.itemsUsed}`, W / 2, 290);
+  ctx.font = '800 20px "Trebuchet MS", sans-serif';
+  ctx.fillText(`${formatTime(state.player.finishTime)} · best ${formatTime(state.player.bestLap)} · S${state.stats.grades.S} A${state.stats.grades.A} B${state.stats.grades.B} · surges ${state.stats.surges} · passes ${state.stats.overtakes}`, W / 2, 258);
 
-  standings().forEach((row, i) => {
-    const y = 332 + i * 33;
-    if (row.you) {
-      roundRectPath(400, y - 15, 480, 30, 9);
-      ctx.fillStyle = 'rgba(255,180,0,0.28)'; ctx.fill();
-    }
-    ctx.fillStyle = row.racer.body;
-    ctx.beginPath(); ctx.arc(436, y, 10, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = row.you ? '#ffd23e' : '#fff7e8';
-    ctx.font = `${row.you ? '900' : '700'} 20px "Trebuchet MS", sans-serif`;
-    ctx.textAlign = 'left';
-    ctx.fillText(`${i + 1}.  ${row.racer.name}`, 458, y + 1);
-    ctx.textAlign = 'right';
-    ctx.fillText(row.finished ? formatTime(row.finishTime) : 'on track', 848, y + 1);
-    ctx.textAlign = 'center';
-  });
-  drawButton(W / 2 - 170, 592, 340, 58, '↻  RACE AGAIN', 'start');
+  if (inCup) {
+    ctx.fillStyle = '#ffd23e';
+    ctx.font = '900 19px "Trebuchet MS", sans-serif';
+    ctx.fillText(cupDone ? 'FINAL CUP STANDINGS' : `CUP STANDINGS AFTER RACE ${state.cup.race + 1}/${CUP_RACES}`, W / 2, 292);
+    cupRows.forEach((row, i) => {
+      const y = 326 + i * 33;
+      if (row.you) {
+        roundRectPath(380, y - 15, 520, 30, 9);
+        ctx.fillStyle = 'rgba(255,180,0,0.28)'; ctx.fill();
+      }
+      ctx.fillStyle = row.racer.body;
+      ctx.beginPath(); ctx.arc(416, y, 10, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = row.you ? '#ffd23e' : '#fff7e8';
+      ctx.font = `${row.you ? '900' : '700'} 20px "Trebuchet MS", sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.fillText(`${i + 1}.  ${row.racer.name}`, 438, y + 1);
+      ctx.textAlign = 'right';
+      ctx.fillText(`${row.points} pts`, 868, y + 1);
+      ctx.textAlign = 'center';
+    });
+  } else {
+    standings().forEach((row, i) => {
+      const y = 306 + i * 33;
+      if (row.you) {
+        roundRectPath(380, y - 15, 520, 30, 9);
+        ctx.fillStyle = 'rgba(255,180,0,0.28)'; ctx.fill();
+      }
+      ctx.fillStyle = row.racer.body;
+      ctx.beginPath(); ctx.arc(416, y, 10, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = row.you ? '#ffd23e' : '#fff7e8';
+      ctx.font = `${row.you ? '900' : '700'} 20px "Trebuchet MS", sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.fillText(`${i + 1}.  ${row.racer.name}`, 438, y + 1);
+      ctx.textAlign = 'right';
+      ctx.fillText(row.finished ? formatTime(row.finishTime) : 'on track', 868, y + 1);
+      ctx.textAlign = 'center';
+    });
+  }
+  if (inCup && !cupDone) {
+    const next = CIRCUITS[state.cup.order[state.cup.race + 1]];
+    const finale = state.cup.race + 1 === CUP_RACES - 1;
+    drawButton(W / 2 - 220, 600, 440, 58, `▶  NEXT: ${next.name.toUpperCase()}${finale ? ' · REVERSE' : ''}`, 'next');
+  } else if (inCup) {
+    drawButton(W / 2 - 170, 600, 340, 58, '🏆  NEW CUP', 'cup');
+  } else {
+    drawButton(W / 2 - 170, 592, 340, 58, '↻  RACE AGAIN', 'single');
+  }
 }
 
 function drawPaused() {
@@ -1031,9 +1441,10 @@ function render() {
   if (state.shake > 0) {
     ctx.translate((Math.random() - 0.5) * state.shake * 22, (Math.random() - 0.5) * state.shake * 14);
   }
-  drawBackdrop(ctx, W, H, state.backdropShift, state.time);
+  drawBackdrop(ctx, W, H, state.backdropShift, state.time, circuit().theme);
   drawRoad();
   drawPlayerKart();
+  drawWindLines();
   ctx.restore();
 
   if (state.mode === 'title') drawTitle();
@@ -1045,36 +1456,65 @@ function render() {
 
 // ---------- staged states for screenshots & the self-test ----------
 
+function stageCup(race, points) {
+  state.cup = { race, order: [0, 1, 2], points: {}, places: {} };
+  RACERS.forEach((racer, i) => {
+    state.cup.points[racer.name] = points[i] || 0;
+    state.cup.places[racer.name] = i + 1;
+  });
+}
+
 function stageShot(name) {
-  resetRace();
   state.time = 12.4;
   if (name === 'cover') {
-    state.mode = 'title';
+    // The grid, one frame: karts, HUD, minimap, item slot, cup banner.
+    loadCircuit(0, false);
+    stageCup(0, [0, 0, 0, 0, 0, 0, 0, 0]);
+    resetRace();
+    state.mode = 'countdown';
+    state.countdown = 2.4;
+    state.player.item = 'chili';
   } else if (name === 'race') {
+    loadCircuit(0, false);
+    stageCup(0, [0, 0, 0, 0, 0, 0, 0, 0]);
+    resetRace();
     state.mode = 'racing';
     state.raceTime = 74.6;
     const p = state.player;
-    p.progress = LAP_LENGTH + 228 * SEG_LEN;
-    p.x = -0.18; p.speed = 9050; p.lapIndex = 1; p.lapStart = 38.2;
-    p.lapTimes = [36.4]; p.bestLap = 36.4; p.item = 'chili';
-    const offsets = [5600, 3600, 1900, 700, -1500, -3400, -5600];
+    p.progress = LAP_LENGTH + 300 * SEG_LEN;
+    p.x = -0.18; p.speed = 9250; p.lapIndex = 1; p.lapStart = 38.2;
+    p.lapTimes = [36.4]; p.bestLap = 36.4; p.item = 'bubble';
+    p.cornerChain = 2;
+    state.stats.grades = { S: 2, A: 1, B: 0 };
+    state.stats.overtakes = 3;
+    const offsets = [5600, 3600, 1900, -700, -1500, -3400, -5600];
     state.rivals.forEach((r, i) => {
       r.progress = p.progress + offsets[i];
       r.x = [-0.5, 0.42, -0.15, 0.55, -0.45, 0.3, -0.2][i];
       r.speed = 8500;
     });
     state.place = currentPlace();
+    state.cornerPopup = { grade: 'S', name: corners[0].name, chain: 2, started: state.time - 0.4, until: state.time + 99 };
+    state.overtakePopup = { text: `▲ P${state.place} — passed ${state.rivals[3].racer.name}!`, until: state.time + 99 };
     showMessage('LAP 2 / 3', 99);
   } else if (name === 'item') {
+    // Ashfall Coast, slipstream firing through an INFERNO drift.
+    loadCircuit(1, false);
+    stageCup(1, [10, 8, 6, 5, 4, 3, 2, 1]);
+    resetRace();
     state.mode = 'racing';
     state.raceTime = 112.3;
     const p = state.player;
     p.progress = LAP_LENGTH * 1 + 414 * SEG_LEN;
-    p.x = 0.34; p.speed = 11800; p.lapIndex = 1; p.lapStart = 74.0;
+    p.x = 0.34; p.speed = 12100; p.lapIndex = 1; p.lapStart = 74.0;
     p.lapTimes = [35.8]; p.bestLap = 35.8;
     p.boostUntil = state.raceTime + 2;
     p.shieldUntil = state.raceTime + 5;
-    p.drifting = true; p.driftCharge = 1.05; p.steerVisual = 0.9;
+    p.slipBoostUntil = state.raceTime + 1.2;
+    p.drifting = true; p.driftCharge = 1.42; p.steerVisual = 0.9;
+    p.cornerChain = 1;
+    state.stats.grades = { S: 3, A: 2, B: 1 };
+    state.stats.slipstreams = 2;
     const offsets = [1500, 2900, 4700, -900, -2600, -4300, -6200];
     state.rivals.forEach((r, i) => {
       r.progress = p.progress + offsets[i];
@@ -1083,23 +1523,31 @@ function stageShot(name) {
     });
     state.peels = [{ progress: p.progress + 2600, x: -0.1, owner: 'Mango Mae', born: state.raceTime - 2 }];
     state.place = currentPlace();
-    showToast('CHILI BOOST!  Bubble shield up', 99);
+    for (let i = 0; i < 24; i++) spawnDriftSparks(0.9);
+    showToast('SLIPSTREAM!  INFERNO drift — release for boost', 99);
   } else if (name === 'finish') {
+    // Cup finale done: champion on points after the reverse race.
+    loadCircuit(2, true);
+    stageCup(2, [28, 22, 19, 15, 12, 9, 6, 4]);
+    resetRace();
     state.mode = 'finished';
-    state.raceTime = 108.4;
+    state.raceTime = 121.4;
     const p = state.player;
     p.progress = TOTAL_LAPS * LAP_LENGTH + 900;
     p.x = 0.1; p.speed = 7600; p.lapIndex = TOTAL_LAPS;
-    p.lapTimes = [36.9, 35.8, 35.7]; p.bestLap = 35.7;
-    p.finished = true; p.finishTime = 108.4;
+    p.lapTimes = [41.9, 39.8, 39.7]; p.bestLap = 39.7;
+    p.finished = true; p.finishTime = 121.4;
     state.rivals.forEach((r, i) => {
       r.progress = TOTAL_LAPS * LAP_LENGTH - 2600 - i * 3400;
       r.x = [-0.45, 0.4, -0.2, 0.55, -0.5, 0.25, -0.35][i];
       r.speed = 8000;
-      if (i < 2) { r.finished = true; r.finishTime = 110.2 + i * 1.9; r.progress = TOTAL_LAPS * LAP_LENGTH + 300 - i * 500; }
+      if (i < 2) { r.finished = true; r.finishTime = 123.2 + i * 1.9; r.progress = TOTAL_LAPS * LAP_LENGTH + 300 - i * 500; }
     });
     state.finalPlace = 1;
     state.stats.itemsUsed = 6;
+    state.stats.grades = { S: 4, A: 3, B: 0 };
+    state.stats.surges = 2;
+    state.stats.overtakes = 7;
     state.confetti = [];
     spawnConfetti(170);
     for (const c of state.confetti) c.y = Math.random() * H * 0.75;
@@ -1108,26 +1556,48 @@ function stageShot(name) {
 }
 
 function runSelftest() {
+  // Drive a whole cup through the real physics: three circuits, the
+  // finale in reverse, points banked after every race.
   state.autopilot = true;
-  startRace(true);
+  loadCircuit(0, false);
+  startCup(true);
+  const races = [];
   let steps = 0;
   const dt = 1 / 30;
-  while (state.mode === 'racing' && steps < 24000) {
+  while (steps < 60000) {
+    if (state.mode === 'finished') {
+      races.push({
+        circuit: circuitLabel(),
+        place: state.finalPlace,
+        raceTime: Math.round(state.raceTime * 10) / 10,
+        laps: state.player.lapTimes.map((t) => Math.round(t * 10) / 10),
+        grades: { ...state.stats.grades },
+        bestChain: state.stats.bestChain,
+        surges: state.stats.surges,
+        overtakes: state.stats.overtakes,
+        slipstreams: state.stats.slipstreams,
+        pickups: state.stats.pickups,
+        itemsUsed: state.stats.itemsUsed,
+        drifts: state.stats.drifts,
+      });
+      if (state.cup.race >= CUP_RACES - 1) break;
+      advanceCup(true);
+      continue;
+    }
+    if (state.mode !== 'racing') break;
     update(dt);
     steps++;
   }
+  const cupRows = cupStandings();
   const result = {
-    ok: state.mode === 'finished' && state.player.finished,
+    ok: races.length === CUP_RACES && state.mode === 'finished',
     mode: state.mode,
-    place: state.finalPlace,
-    raceTime: Math.round(state.raceTime * 10) / 10,
-    laps: state.player.lapTimes.map((t) => Math.round(t * 10) / 10),
-    pickups: state.stats.pickups,
-    itemsUsed: state.stats.itemsUsed,
-    bumps: state.stats.bumps,
-    drifts: state.stats.drifts,
+    races,
+    cupChampion: cupRows.length ? cupRows[0].racer.name : null,
+    cupPoints: cupRows.map((r) => `${r.racer.name}:${r.points}`),
+    layouts: CIRCUITS.length * 2,
+    namedCorners: CIRCUIT_CORNER_COUNTS.reduce((a, b) => a + b, 0),
     steps,
-    segments: segments.length,
   };
   window.__selftest = result;
   const el = document.getElementById('fallback');
@@ -1152,7 +1622,13 @@ canvas.addEventListener('pointerdown', (event) => {
   const pt = canvasPoint(event);
   for (const b of state.buttons) {
     if (pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h) {
-      if (b.action === 'start') startRace();
+      if (b.action === 'cup') startCup();
+      else if (b.action === 'single') startSingle();
+      else if (b.action === 'next') advanceCup();
+      else if (b.action.startsWith('circuit:')) {
+        loadCircuit(Number(b.action.split(':')[1]), state.reverse);
+        resetRace();
+      }
       else if (b.action === 'resume') state.mode = 'racing';
       else if (b.action === 'item') useItem();
       return;
@@ -1180,7 +1656,16 @@ window.addEventListener('keydown', (event) => {
   if (key === 'shift') keys.add('shift');
   else keys.add(key);
   if (key === ' ' && state.mode === 'racing') useItem();
-  if (key === 'enter' && (state.mode === 'title' || state.mode === 'finished')) startRace();
+  if (key === 'enter' && state.mode === 'title') startCup();
+  if (key === 'enter' && state.mode === 'finished') advanceCup();
+  if (state.mode === 'title' && ['1', '2', '3'].includes(key)) {
+    loadCircuit(Number(key) - 1, state.reverse);
+    resetRace();
+  }
+  if (state.mode === 'title' && key === 'v') {
+    loadCircuit(state.circuitIndex, !state.reverse);
+    resetRace();
+  }
   if (key === 'r' && state.mode !== 'title') startRace();
   if (key === 'p' || key === 'escape') {
     if (state.mode === 'racing') { state.mode = 'paused'; audio.stopEngine(); }
@@ -1194,6 +1679,9 @@ window.addEventListener('keyup', (event) => {
 
 // ---------- boot ----------
 
+if (params.get('circuit') != null || params.get('reverse') === '1') {
+  loadCircuit(Number(params.get('circuit') || 0), params.get('reverse') === '1');
+}
 resetRace();
 document.body.classList.add('ready');
 if (selftestMode) {

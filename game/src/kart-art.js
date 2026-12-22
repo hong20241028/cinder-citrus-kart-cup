@@ -258,13 +258,15 @@ export function drawRoadside(ctx, type, cx, groundY, w, time = 0) {
 }
 
 // Sunset sky, the volcano, layered hills and a low sun. `shift` is the
-// parallax offset earned by steering through curves.
-export function drawBackdrop(ctx, W, H, shift, time) {
+// parallax offset earned by steering through curves. Each circuit
+// brings its own sky: grove sunset, ashfall dusk, mesa gold.
+export function drawBackdrop(ctx, W, H, shift, time, theme) {
+  const skyColors = (theme && theme.sky) || ['#2b4c7e', '#7c5aa6', '#e86a5e', '#ffb35c'];
   const sky = ctx.createLinearGradient(0, 0, 0, H * 0.62);
-  sky.addColorStop(0, '#2b4c7e');
-  sky.addColorStop(0.42, '#7c5aa6');
-  sky.addColorStop(0.72, '#e86a5e');
-  sky.addColorStop(1, '#ffb35c');
+  sky.addColorStop(0, skyColors[0]);
+  sky.addColorStop(0.42, skyColors[1]);
+  sky.addColorStop(0.72, skyColors[2]);
+  sky.addColorStop(1, skyColors[3]);
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, W, H);
 
@@ -333,8 +335,8 @@ export function drawBackdrop(ctx, W, H, shift, time) {
     }
     ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
   };
-  hill('#7a4a56', 74, H * 0.60, shift * 0.6);
-  hill('#4c5b3a', 46, H * 0.635, shift * 1.1 + 400);
-  ctx.fillStyle = '#3d5228';
+  hill((theme && theme.hills[0]) || '#7a4a56', 74, H * 0.60, shift * 0.6);
+  hill((theme && theme.hills[1]) || '#4c5b3a', 46, H * 0.635, shift * 1.1 + 400);
+  ctx.fillStyle = (theme && theme.ground) || '#3d5228';
   ctx.fillRect(0, H * 0.625, W, H * 0.375);
 }
